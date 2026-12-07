@@ -40,6 +40,12 @@
 </section>
 
 @code {
+    protected override async Task OnInitializedAsync()
+    {
+        await Inventory.LoadAsync();
+        await MovementService.LoadAsync();
+    }
+
     private WeeklyCmv PreviousWeekCmv =>
         MovementService.CalculatePreviousWeekCmv(DateTime.Today, purchases: null, revenue: null);
 

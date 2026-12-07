@@ -44,10 +44,10 @@
         </div>
         <div class="field stock-search-field stock-total-search-field">
             <label for="stock-search">Buscar insumo</label>
-            <InputText id="stock-search"
-                       @bind-Value="_search"
-                       @bind-Value:event="oninput"
-                       placeholder="Digite o nome do insumo" />
+            <input id="stock-search"
+                   @bind="_search"
+                   @bind:event="oninput"
+                   placeholder="Digite o nome do insumo" />
         </div>
         <div class="stock-date-presets" role="group" aria-label="Atalhos de período">
             <button class="stock-date-preset @GetMonthPresetClass(previousMonth: false)"
@@ -156,10 +156,17 @@
 </section>
 
 @code {
+    private static readonly CultureInfo CsvCulture = CultureInfo.GetCultureInfo("pt-BR");
     private DateTime? _startDate;
     private DateTime? _endDate;
     private Guid? _categoryId;
     private string _search = string.Empty;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await Inventory.LoadAsync();
+        await MovementService.LoadAsync();
+    }
 
     private async Task ExportFilteredItemsAsync()
     {
@@ -176,8 +183,8 @@
             csv.Append(EscapeCsv(item.Name)).Append(';')
                 .Append(EscapeCsv(item.CategoryName)).Append(';')
                 .Append(item.Quantity.ToString(CultureInfo.InvariantCulture)).Append(';')
-                .Append(item.Value.ToString(CultureInfo.InvariantCulture)).Append(';')
-                .AppendLine((item.Value * item.Quantity).ToString(CultureInfo.InvariantCulture));
+                .Append(item.Value.ToString("0.00", CsvCulture)).Append(';')
+                .AppendLine((item.Value * item.Quantity).ToString("0.00", CsvCulture));
         }
 
         var module = await JS.InvokeAsync<IJSObjectReference>("import", "./file-download.js");

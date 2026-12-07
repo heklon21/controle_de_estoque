@@ -92,10 +92,10 @@
                 </div>
                 <div class="field stock-search-field stock-total-search-field">
                     <label for="items-search">Buscar insumo</label>
-                    <InputText id="items-search"
-                               @bind-Value="_search"
-                               @bind-Value:event="oninput"
-                               placeholder="Digite o nome do insumo" />
+                    <input id="items-search"
+                           @bind="_search"
+                           @bind:event="oninput"
+                           placeholder="Digite o nome do insumo" />
                 </div>
                 <button class="button button-secondary clear-stock-filters"
                         type="button"
@@ -165,7 +165,7 @@
                                         <button class="button-remove"
                                                 type="button"
                                                 aria-label="@($"Remover {item.Name}")"
-                                                @onclick="() => Inventory.Remove(item.Id)">
+                                                @onclick="() => Inventory.RemoveItemAsync(item.Id)">
                                             Remover
                                         </button>
                                     </td>
@@ -182,6 +182,13 @@
 @code {
     private StockItemForm _form = new();
     private DateTime? _startDate;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await Inventory.LoadAsync();
+        await MovementService.LoadAsync();
+    }
+
     private DateTime? _endDate;
     private Guid? _categoryId;
     private string _search = string.Empty;
@@ -249,14 +256,14 @@
         _search = string.Empty;
     }
 
-    private void AddItem()
+    private async Task AddItem()
     {
         if (_form.CategoryId is not Guid categoryId)
         {
             return;
         }
 
-        Inventory.Add(_form.Name.Trim(), categoryId, _form.Value);
+        await Inventory.AddItemAsync(_form.Name.Trim(), categoryId, _form.Value);
         _form = new StockItemForm();
     }
 

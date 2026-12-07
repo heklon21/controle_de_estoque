@@ -1,6 +1,9 @@
+using ControleEstoque.Data;
+using Microsoft.EntityFrameworkCore;
+
 namespace ControleEstoque.Services;
 
-public sealed class StockInventory
+public sealed class StockInventory(IDbContextFactory<StockDbContext> dbFactory)
 {
     private readonly List<StockItem> _items = [];
     private readonly List<StockCategory> _categories = [];
@@ -13,74 +16,130 @@ public sealed class StockInventory
 
     public long TotalQuantity => _items.Sum(item => (long)item.Quantity);
 
-    public bool AddCategory(string name)
+    public async Task LoadAsync(CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var categories = await db.Categorias
+            .AsNoTracking()
+            .OrderBy(category => category.Nome)
+            .Select(category => new StockCategory(category.Id, category.Nome))
+            .ToListAsync(cancellationToken);
+        var items = await db.Insumos
+            .AsNoTracking()
+            .OrderBy(insumo => insumo.Nome)
+            .Select(insumo => new StockItem(
+                insumo.Id,
+                insumo.Nome,
+                insumo.CategoriaId,
+                insumo.Categoria.Nome,
+                insumo.ValorUnitario,
+                insumo.Quantidade))
+            .ToListAsync(cancellationToken);
+
+        _categories.Clear();
+        _categories.AddRange(categories);
+        _items.Clear();
+        _items.AddRange(items);
+    }
+
+    public async Task<bool> AddCategoryAsync(string name, CancellationToken cancellationToken = default)
     {
         var normalizedName = name.Trim();
-        if (_categories.Any(category =>
-                string.Equals(category.Name, normalizedName, StringComparison.OrdinalIgnoreCase)))
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var alreadyExists = await db.Categorias
+            .AnyAsync(
+                category => category.Nome.ToLower() == normalizedName.ToLower(),
+                cancellationToken);
+        if (alreadyExists)
         {
             return false;
         }
 
-        _categories.Add(new StockCategory(Guid.NewGuid(), normalizedName));
+        db.Categorias.Add(new Categoria
+        {
+            Id = Guid.NewGuid(),
+            Nome = normalizedName
+        });
+        await db.SaveChangesAsync(cancellationToken);
+        await LoadAsync(cancellationToken);
         return true;
     }
 
-    public void Add(string name, Guid categoryId, decimal value)
+    public async Task AddItemAsync(
+        string name,
+        Guid categoryId,
+        decimal value,
+        CancellationToken cancellationToken = default)
     {
-        var category = _categories.FirstOrDefault(item => item.Id == categoryId)
-            ?? throw new InvalidOperationException("A categoria selecionada não está cadastrada.");
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var categoryExists = await db.Categorias
+            .AnyAsync(category => category.Id == categoryId, cancellationToken);
+        if (!categoryExists)
+        {
+            throw new InvalidOperationException("A categoria selecionada não está cadastrada.");
+        }
 
-        _items.Add(new StockItem(Guid.NewGuid(), name, category.Id, category.Name, value, 0));
+        db.Insumos.Add(new Insumo
+        {
+            Id = Guid.NewGuid(),
+            Nome = name.Trim(),
+            CategoriaId = categoryId,
+            ValorUnitario = value,
+            Quantidade = 0,
+            CriadoEm = DateTime.Now
+        });
+        await db.SaveChangesAsync(cancellationToken);
+        await LoadAsync(cancellationToken);
     }
 
-    public bool TryApplyMovement(IReadOnlyDictionary<Guid, long> quantities, bool isEntry, out string error)
+    public async Task<bool> RemoveItemAsync(Guid id, CancellationToken cancellationToken = default)
     {
-        var updates = new List<(int Index, int Quantity)>();
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var removed = await db.Insumos
+            .Where(insumo => insumo.Id == id)
+            .ExecuteDeleteAsync(cancellationToken);
+        if (removed == 0)
+        {
+            return false;
+        }
 
+        await LoadAsync(cancellationToken);
+        return true;
+    }
+
+    internal static (bool Success, string Error) ApplyMovement(
+        IReadOnlyDictionary<Guid, Insumo> items,
+        IReadOnlyDictionary<Guid, long> quantities,
+        bool isEntry)
+    {
         foreach (var (itemId, amount) in quantities)
         {
-            var index = _items.FindIndex(item => item.Id == itemId);
-            if (index < 0)
+            if (!items.TryGetValue(itemId, out var item))
             {
-                error = "Um dos insumos selecionados não está mais cadastrado.";
-                return false;
+                return (false, "Um dos insumos selecionados não está mais cadastrado.");
             }
 
             if (amount <= 0)
             {
-                error = "A quantidade movimentada deve ser maior que zero.";
-                return false;
+                return (false, "A quantidade movimentada deve ser maior que zero.");
             }
 
-            var currentQuantity = _items[index].Quantity;
-            var updatedQuantity = isEntry ? currentQuantity + amount : currentQuantity - amount;
+            var updatedQuantity = isEntry ? item.Quantidade + amount : item.Quantidade - amount;
             if (updatedQuantity < 0)
             {
-                error = $"Estoque insuficiente para o insumo \"{_items[index].Name}\".";
-                return false;
+                return (false, $"Estoque insuficiente para o insumo \"{item.Nome}\".");
             }
 
             if (updatedQuantity > int.MaxValue)
             {
-                error = $"A quantidade do insumo \"{_items[index].Name}\" excede o limite permitido.";
-                return false;
+                return (false, $"A quantidade do insumo \"{item.Nome}\" excede o limite permitido.");
             }
 
-            updates.Add((index, (int)updatedQuantity));
+            item.Quantidade = (int)updatedQuantity;
         }
 
-        foreach (var (index, quantity) in updates)
-        {
-            _items[index] = _items[index] with { Quantity = quantity };
-        }
-
-        error = string.Empty;
-        return true;
+        return (true, string.Empty);
     }
-
-    public bool Remove(Guid id) =>
-        _items.RemoveAll(item => item.Id == id) > 0;
 }
 
 public sealed record StockCategory(Guid Id, string Name);

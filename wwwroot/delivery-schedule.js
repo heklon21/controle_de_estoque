@@ -3,72 +3,81 @@ const couriersStorageKey = "controle-estoque.delivery-couriers";
 const meetingsStorageKey = "controle-estoque.agenda-meetings";
 const tasksStorageKey = "controle-estoque.agenda-tasks";
 
-export function load() {
-    const stored = localStorage.getItem(storageKey);
+function readStoredArray(key) {
+    const stored = localStorage.getItem(key);
     if (!stored) {
         return [];
     }
 
-    return JSON.parse(stored).map(shift => {
-        if (shift.turno || shift.Turno) {
-            return shift;
-        }
-
-        const legacyTime = shift.time ?? shift.Time ?? "";
-        const legacyHour = Number.parseInt(legacyTime.split(":")[0], 10);
-        const turno = Number.isFinite(legacyHour) && (legacyHour < 6 || legacyHour >= 18)
-            ? "Noite"
-            : "Dia";
-
-        return { ...shift, turno };
-    });
+    try {
+        const parsed = JSON.parse(stored);
+        return Array.isArray(parsed) ? parsed : [];
+    } catch {
+        return [];
+    }
 }
 
-export function save(shifts) {
-    localStorage.setItem(storageKey, JSON.stringify(shifts));
+export function clearLegacy() {
+    localStorage.removeItem(storageKey);
+    localStorage.removeItem(couriersStorageKey);
+    localStorage.removeItem(meetingsStorageKey);
+    localStorage.removeItem(tasksStorageKey);
+}
+
+export function load() {
+    return readStoredArray(storageKey)
+        .filter(shift => shift && typeof shift === "object")
+        .map(shift => {
+            if (shift.turno || shift.Turno) {
+                return shift;
+            }
+
+            const legacyTime = shift.time ?? shift.Time ?? "";
+            const legacyHour = Number.parseInt(legacyTime.split(":")[0], 10);
+            const turno = Number.isFinite(legacyHour) && (legacyHour < 6 || legacyHour >= 18)
+                ? "Noite"
+                : "Dia";
+
+            return { ...shift, turno };
+        });
 }
 
 export function loadCouriers() {
-    const stored = localStorage.getItem(couriersStorageKey);
-    return stored ? JSON.parse(stored) : [];
-}
-
-export function saveCouriers(couriers) {
-    localStorage.setItem(couriersStorageKey, JSON.stringify(couriers));
+    return readStoredArray(couriersStorageKey)
+        .filter(courier => typeof courier === "string");
 }
 
 export function loadMeetings() {
     return loadAgendaItems(meetingsStorageKey);
 }
 
-export function saveMeetings(meetings) {
-    localStorage.setItem(meetingsStorageKey, JSON.stringify(meetings));
-}
-
 export function loadTasks() {
     return loadAgendaItems(tasksStorageKey);
 }
 
-export function saveTasks(tasks) {
-    localStorage.setItem(tasksStorageKey, JSON.stringify(tasks));
-}
-
 function loadAgendaItems(storageKey) {
-    const stored = localStorage.getItem(storageKey);
-    if (!stored) {
-        return [];
-    }
+    return readStoredArray(storageKey)
+        .filter(item => item && typeof item === "object")
+        .map(item => {
+            const participants = Array.isArray(item.participants)
+                ? item.participants
+                : Array.isArray(item.Participants)
+                    ? item.Participants
+                    : null;
 
-    return JSON.parse(stored).map(item => {
-        const participants = item.participants ?? item.Participants;
-        if (Array.isArray(participants)) {
-            return item;
-        }
+            if (participants) {
+                return {
+                    ...item,
+                    participants: participants.filter(participant => typeof participant === "string")
+                };
+            }
 
-        const legacyParticipant = item.participant ?? item.Participant;
-        return {
-            ...item,
-            participants: legacyParticipant ? [legacyParticipant] : []
-        };
-    });
+            const legacyParticipant = item.participant ?? item.Participant;
+            return {
+                ...item,
+                participants: typeof legacyParticipant === "string" && legacyParticipant.trim()
+                    ? [legacyParticipant]
+                    : []
+            };
+        });
 }

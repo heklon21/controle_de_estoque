@@ -1,10 +1,42 @@
+using ControleEstoque.Data;
+using Microsoft.EntityFrameworkCore;
+
 namespace ControleEstoque.Services;
 
-public sealed class StockMovementService(StockInventory inventory)
+public sealed class StockMovementService(
+    StockInventory inventory,
+    IDbContextFactory<StockDbContext> dbFactory)
 {
     private readonly List<StockMovement> _movements = [];
 
     public IReadOnlyList<StockMovement> Movements => _movements;
+
+    public async Task LoadAsync(CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var movements = await db.Movimentacoes
+            .AsNoTracking()
+            .Include(movement => movement.Itens)
+            .OrderByDescending(movement => movement.OcorridoEm)
+            .ToListAsync(cancellationToken);
+
+        _movements.Clear();
+        _movements.AddRange(movements.Select(movement => new StockMovement(
+            movement.Id,
+            movement.OcorridoEm,
+            movement.Entrada,
+            movement.Motivo,
+            movement.Observacao,
+            movement.Itens
+                .OrderBy(item => item.NomeInsumo)
+                .Select(item => new StockMovementLine(
+                    item.InsumoId,
+                    item.NomeInsumo,
+                    item.CategoriaId,
+                    item.ValorUnitario,
+                    item.Quantidade))
+                .ToArray())));
+    }
 
     public WeeklyCmv CalculatePreviousWeekCmv(
         DateTime referenceDate,
@@ -42,24 +74,22 @@ public sealed class StockMovementService(StockInventory inventory)
             percentage);
     }
 
-    public bool TryCreate(
+    public async Task<(bool Success, string Error)> TryCreateAsync(
         DateTime occurredAt,
         bool isEntry,
         string reason,
         string? observation,
         IReadOnlyCollection<StockMovementLineDraft> lines,
-        out string error)
+        CancellationToken cancellationToken = default)
     {
         if (lines.Count == 0)
         {
-            error = "Adicione pelo menos um insumo à movimentação.";
-            return false;
+            return (false, "Adicione pelo menos um insumo à movimentação.");
         }
 
         if (lines.Any(line => line.ItemId == Guid.Empty || line.Quantity <= 0))
         {
-            error = "Selecione um insumo e informe uma quantidade maior que zero para cada linha.";
-            return false;
+            return (false, "Selecione um insumo e informe uma quantidade maior que zero para cada linha.");
         }
 
         var quantities = new Dictionary<Guid, long>();
@@ -69,36 +99,49 @@ public sealed class StockMovementService(StockInventory inventory)
             quantities[line.ItemId] = currentQuantity + line.Quantity;
         }
 
-        if (!inventory.TryApplyMovement(quantities, isEntry, out error))
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+
+        var itemIds = quantities.Keys.ToArray();
+        var items = await db.Insumos
+            .Where(item => itemIds.Contains(item.Id))
+            .ToDictionaryAsync(item => item.Id, cancellationToken);
+        var (success, error) = StockInventory.ApplyMovement(items, quantities, isEntry);
+        if (!success)
         {
-            return false;
+            return (false, error);
         }
 
-        var movementLines = quantities
-            .Select(entry =>
+        var movement = new Movimentacao
+        {
+            Id = Guid.NewGuid(),
+            OcorridoEm = occurredAt,
+            Entrada = isEntry,
+            Motivo = reason,
+            Observacao = observation?.Trim() ?? string.Empty
+        };
+
+        foreach (var (itemId, quantity) in quantities)
+        {
+            var item = items[itemId];
+            movement.Itens.Add(new MovimentacaoItem
             {
-                var item = inventory.Items.First(stockItem => stockItem.Id == entry.Key);
-                return new StockMovementLine(
-                    item.Id,
-                    item.Name,
-                    item.CategoryId,
-                    item.Value,
-                    (int)entry.Value);
-            })
-            .ToArray();
+                Id = Guid.NewGuid(),
+                InsumoId = item.Id,
+                NomeInsumo = item.Nome,
+                CategoriaId = item.CategoriaId,
+                ValorUnitario = item.ValorUnitario,
+                Quantidade = (int)quantity
+            });
+        }
 
-        _movements.Insert(
-            0,
-            new StockMovement(
-                Guid.NewGuid(),
-                occurredAt,
-                isEntry,
-                reason,
-                observation?.Trim() ?? string.Empty,
-                movementLines));
+        db.Movimentacoes.Add(movement);
+        await db.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
 
-        error = string.Empty;
-        return true;
+        await LoadAsync(cancellationToken);
+        await inventory.LoadAsync(cancellationToken);
+        return (true, string.Empty);
     }
 
     private static decimal GetSignedValue(StockMovement movement) =>

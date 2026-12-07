@@ -1,6 +1,6 @@
 @using Microsoft.JSInterop
-@implements IAsyncDisposable
 @inject IJSRuntime JS
+@inject AgendaRepository Agenda
 
 <section class="panel delivery-schedule-panel" aria-labelledby="delivery-schedule-title">
     <header class="delivery-schedule-heading">
@@ -302,7 +302,7 @@
                 <details class="delivery-courier-registration">
                     <summary>
                         <span>Cadastro de entregadores</span>
-                        <span class="delivery-courier-count">@_couriers.Count cadastrados</span>
+                        <span class="delivery-courier-count">@_couriers.Count @(_couriers.Count == 1 ? "cadastrado" : "cadastrados")</span>
                     </summary>
                     <div class="delivery-courier-registration-content">
                         <label class="delivery-shift-field">
@@ -363,7 +363,6 @@
     private readonly List<AgendaMeeting> _tasks = [];
     private readonly List<string> _couriers = [];
     private readonly HashSet<DateTime> _selectedMeetingDates = [];
-    private IJSObjectReference? _storageModule;
     private DateTime _displayedMonth = new(DateTime.Today.Year, DateTime.Today.Month, 1);
     private DateTime _selectedDate = DateTime.Today;
     private string _courierName = string.Empty;
@@ -430,21 +429,92 @@
             return;
         }
 
-        _storageModule = await JS.InvokeAsync<IJSObjectReference>("import", "./delivery-schedule.js");
-        var storedShifts = await _storageModule.InvokeAsync<DeliveryShift[]>("load");
-        var storedCouriers = await _storageModule.InvokeAsync<string[]>("loadCouriers");
-        var storedMeetings = await _storageModule.InvokeAsync<AgendaMeeting[]>("loadMeetings");
-        var storedTasks = await _storageModule.InvokeAsync<AgendaMeeting[]>("loadTasks");
-        _shifts.AddRange(storedShifts.Where(shift => !string.IsNullOrWhiteSpace(shift.Courier)));
-        _meetings.AddRange(storedMeetings.Where(meeting => !string.IsNullOrWhiteSpace(meeting.Title)));
-        _tasks.AddRange(storedTasks.Where(task => !string.IsNullOrWhiteSpace(task.Title)));
-        _couriers.AddRange(storedCouriers
-            .Where(courier => !string.IsNullOrWhiteSpace(courier))
-            .Select(courier => courier.Trim())
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(courier => courier, StringComparer.CurrentCultureIgnoreCase));
+        var snapshot = await Agenda.LoadAsync();
+        if (IsEmpty(snapshot))
+        {
+            var legacy = await LoadLegacyAgendaAsync();
+            if (legacy is not null)
+            {
+                await Agenda.ImportLegacyAsync(legacy);
+                snapshot = await Agenda.LoadAsync();
+                await ClearLegacyStorageAsync();
+            }
+        }
+
+
+        _shifts.AddRange(snapshot.Shifts);
+        _meetings.AddRange(snapshot.Meetings.Select(NormalizeAgendaItem));
+        _tasks.AddRange(snapshot.Tasks.Select(NormalizeAgendaItem));
+        _couriers.AddRange(snapshot.Couriers);
         _isLoaded = true;
         await InvokeAsync(StateHasChanged);
+    }
+
+    private static bool IsEmpty(AgendaSnapshot snapshot) =>
+        snapshot.Shifts.Count == 0 &&
+        snapshot.Meetings.Count == 0 &&
+        snapshot.Tasks.Count == 0 &&
+        snapshot.Couriers.Count == 0;
+
+    private async Task<AgendaSnapshot?> LoadLegacyAgendaAsync()
+    {
+        try
+        {
+            await using var module = await JS.InvokeAsync<IJSObjectReference>("import", "./delivery-schedule.js");
+            var shifts = await module.InvokeAsync<DeliveryShift[]>("load") ?? [];
+            var couriers = await module.InvokeAsync<string[]>("loadCouriers") ?? [];
+            var meetings = await module.InvokeAsync<AgendaMeeting[]>("loadMeetings") ?? [];
+            var tasks = await module.InvokeAsync<AgendaMeeting[]>("loadTasks") ?? [];
+
+            var legacy = new AgendaSnapshot(
+                shifts
+                    .Where(shift => shift is not null && !string.IsNullOrWhiteSpace(shift.Courier))
+                    .Select(shift =>
+                    {
+                        shift.Turno = string.IsNullOrWhiteSpace(shift.Turno) ? "Dia" : shift.Turno;
+                        return shift;
+                    })
+                    .ToArray(),
+                meetings
+                    .Where(meeting => meeting is not null && !string.IsNullOrWhiteSpace(meeting.Title))
+                    .Select(NormalizeAgendaItem)
+                    .ToArray(),
+                tasks
+                    .Where(task => task is not null && !string.IsNullOrWhiteSpace(task.Title))
+                    .Select(NormalizeAgendaItem)
+                    .ToArray(),
+                couriers
+                    .Where(courier => !string.IsNullOrWhiteSpace(courier))
+                    .Select(courier => courier.Trim())
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray());
+
+            return IsEmpty(legacy) ? null : legacy;
+        }
+        catch (JSException)
+        {
+            return null;
+        }
+        catch (JSDisconnectedException)
+        {
+            return null;
+        }
+    }
+
+    private async Task ClearLegacyStorageAsync()
+    {
+        try
+        {
+            await using var module = await JS.InvokeAsync<IJSObjectReference>("import", "./delivery-schedule.js");
+            await module.InvokeVoidAsync("clearLegacy");
+        }
+        catch (JSException)
+        {
+            // Importação já concluída no banco; limpar o navegador é apenas cortesia.
+        }
+        catch (JSDisconnectedException)
+        {
+        }
     }
 
     private IReadOnlyList<DeliveryShift> ShiftsFor(DateTime day) =>
@@ -502,6 +572,17 @@
 
     private string GetEmptyAgendaMessage() =>
         _showTasks ? "Nenhuma tarefa nesta data." : "Nenhuma reunião ou compromisso nesta data.";
+
+    private static AgendaMeeting NormalizeAgendaItem(AgendaMeeting item)
+    {
+        item.Title = item.Title?.Trim() ?? string.Empty;
+        item.Notes = item.Notes?.Trim() ?? string.Empty;
+        item.Participants = (item.Participants ?? [])
+            .Where(participant => !string.IsNullOrWhiteSpace(participant))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        return item;
+    }
 
     private static string GetAgendaItemLabel(AgendaMeeting agendaItem)
     {
@@ -620,15 +701,16 @@
             return;
         }
 
-        _shifts.Add(new DeliveryShift
+        var shift = new DeliveryShift
         {
             Id = Guid.NewGuid(),
             Date = _selectedDate.Date,
             Courier = courier,
             Turno = _shiftTurno
-        });
+        };
+        _shifts.Add(shift);
         _courierName = string.Empty;
-        await SaveShiftsAsync();
+        await Agenda.AddShiftAsync(shift);
     }
 
     private async Task SaveAgendaItemAsync()
@@ -651,25 +733,32 @@
 
             UpdateAgendaItem(agendaItem, title);
             CancelAgendaItemEdit();
-            await SaveAgendaItemsAsync();
+            await Agenda.UpdateAgendaItemAsync(
+                agendaItem.Id,
+                agendaItem.Title,
+                agendaItem.Time,
+                agendaItem.Notes,
+                agendaItem.Participants);
             return;
         }
 
         var dates = _multiDayMode
             ? _selectedMeetingDates.Order().ToArray()
             : [_selectedDate.Date];
+        var newItems = new List<AgendaMeeting>();
         foreach (var date in dates)
         {
             var agendaItem = new AgendaMeeting { Id = Guid.NewGuid(), Date = date };
             UpdateAgendaItem(agendaItem, title);
             items.Add(agendaItem);
+            newItems.Add(agendaItem);
         }
         _meetingTitle = string.Empty;
         _meetingTime = null;
         _meetingNotes = string.Empty;
         _meetingParticipants.Clear();
         ResetMultiDaySelection();
-        await SaveAgendaItemsAsync();
+        await Agenda.AddAgendaItemsAsync(newItems, _showTasks);
     }
 
     private void UpdateAgendaItem(AgendaMeeting agendaItem, string title)
@@ -711,13 +800,13 @@
         }
         var items = _showTasks ? _tasks : _meetings;
         items.RemoveAll(item => item.Id == agendaItemId);
-        await SaveAgendaItemsAsync();
+        await Agenda.RemoveAgendaItemAsync(agendaItemId);
     }
 
     private async Task RemoveShiftAsync(Guid shiftId)
     {
         _shifts.RemoveAll(shift => shift.Id == shiftId);
-        await SaveShiftsAsync();
+        await Agenda.RemoveShiftAsync(shiftId);
     }
 
     private async Task RegisterCourierAsync()
@@ -731,60 +820,12 @@
         _couriers.Add(courier);
         _couriers.Sort(StringComparer.CurrentCultureIgnoreCase);
         _newCourierName = string.Empty;
-        if (_storageModule is not null)
-        {
-            await _storageModule.InvokeVoidAsync("saveCouriers", _couriers);
-        }
+        await Agenda.RegisterCourierAsync(courier);
     }
 
     private async Task RemoveCourierAsync(string courier)
     {
         _couriers.RemoveAll(name => string.Equals(name, courier, StringComparison.OrdinalIgnoreCase));
-        if (_storageModule is not null)
-        {
-            await _storageModule.InvokeVoidAsync("saveCouriers", _couriers);
-        }
-    }
-
-    private async Task SaveShiftsAsync()
-    {
-        if (_storageModule is not null)
-        {
-            await _storageModule.InvokeVoidAsync("save", _shifts);
-        }
-    }
-
-    private async Task SaveAgendaItemsAsync()
-    {
-        if (_storageModule is not null)
-        {
-            await _storageModule.InvokeVoidAsync(_showTasks ? "saveTasks" : "saveMeetings", _showTasks ? _tasks : _meetings);
-        }
-    }
-
-    public async ValueTask DisposeAsync()
-    {
-        if (_storageModule is not null)
-        {
-            await _storageModule.DisposeAsync();
-        }
-    }
-
-    private sealed class DeliveryShift
-    {
-        public Guid Id { get; set; }
-        public DateTime Date { get; set; }
-        public string Courier { get; set; } = string.Empty;
-        public string Turno { get; set; } = "Dia";
-    }
-
-    private sealed class AgendaMeeting
-    {
-        public Guid Id { get; set; }
-        public DateTime Date { get; set; }
-        public string Title { get; set; } = string.Empty;
-        public TimeOnly? Time { get; set; }
-        public string Notes { get; set; } = string.Empty;
-        public List<string> Participants { get; set; } = [];
+        await Agenda.RemoveCourierAsync(courier);
     }
 }

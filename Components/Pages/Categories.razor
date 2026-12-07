@@ -75,9 +75,12 @@
     private CategoryForm _form = new();
     private string? _errorMessage;
 
-    private void AddCategory()
+    protected override async Task OnInitializedAsync() =>
+        await Inventory.LoadAsync();
+
+    private async Task AddCategory()
     {
-        if (!Inventory.AddCategory(_form.Name))
+        if (!await Inventory.AddCategoryAsync(_form.Name))
         {
             _errorMessage = "Essa categoria já está cadastrada.";
             return;

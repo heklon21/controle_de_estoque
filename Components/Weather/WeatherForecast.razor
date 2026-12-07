@@ -1,10 +1,188 @@
+@inject WeatherService Weather
+
 <section class="panel weather-panel" aria-labelledby="weather-title">
     <header class="weather-heading">
         <div>
             <p class="eyebrow">CLIMA</p>
             <h2 id="weather-title">Previsão do tempo</h2>
-            <p class="subtitle">Londrina, PR</p>
+            <p class="subtitle">@(_forecast?.Location.Label ?? WeatherService.DefaultLocation.Label)</p>
         </div>
+        <form class="weather-search" @onsubmit="SearchAsync" @onsubmit:preventDefault>
+            <input @bind="_city"
+                   @bind:event="oninput"
+                   placeholder="Cidade"
+                   aria-label="Cidade para a previsão"
+                   maxlength="80" />
+            <button type="submit" disabled="@_isLoading">@(_isLoading ? "Buscando..." : "Buscar")</button>
+        </form>
     </header>
-    <p class="weather-message">Dados da previsão do tempo indisponíveis.</p>
+
+    @if (_error is not null)
+    {
+        <p class="weather-message weather-error">@_error</p>
+    }
+    else if (_forecast is null)
+    {
+        <p class="weather-message">Carregando previsão...</p>
+    }
+    else
+    {
+        <div class="weather-current">
+            <div class="weather-current-main">
+                <span class="weather-current-icon" aria-hidden="true">@Icon(_forecast.Now.Code)</span>
+                <div>
+                    <p class="weather-location">@_forecast.Location.Label</p>
+                    <p class="weather-condition">@Describe(_forecast.Now.Code)</p>
+                </div>
+                <span class="weather-temperature">@Temperature(_forecast.Now.Temperature)</span>
+            </div>
+            <div class="weather-details">
+                <div>
+                    <span>Sensação</span>
+                    <strong>@Temperature(_forecast.Now.FeelsLike)</strong>
+                </div>
+                <div>
+                    <span>Umidade</span>
+                    <strong>@(_forecast.Now.Humidity)%</strong>
+                </div>
+                <div>
+                    <span>Vento</span>
+                    <strong>@Speed(_forecast.Now.WindSpeed)</strong>
+                </div>
+                <div>
+                    <span>Chuva agora</span>
+                    <strong>@Rain(_forecast.Now.Precipitation)</strong>
+                </div>
+            </div>
+        </div>
+
+        <div class="weather-forecast-list">
+            @for (var index = 0; index < _forecast.Days.Count; index++)
+            {
+                var day = _forecast.Days[index];
+                <div class="weather-forecast-day">
+                    <span class="weather-day-name">@DayLabel(day, index)</span>
+                    <span class="weather-day-icon" aria-hidden="true">@Icon(day.Code)</span>
+                    <span class="weather-day-condition">@Describe(day.Code)</span>
+                    @if (day.RainChance is not null)
+                    {
+                        <span class="weather-rain-probability">@(day.RainChance)% chuva</span>
+                    }
+                    <span class="weather-day-temperatures">
+                        <strong>@Temperature(day.Max)</strong>
+                        @Temperature(day.Min)
+                    </span>
+                </div>
+            }
+        </div>
+
+        <p class="weather-attribution">
+            Dados: <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a>
+        </p>
+    }
 </section>
+
+@code {
+    private static readonly CultureInfo PtBr = new("pt-BR");
+
+    private WeatherSnapshot? _forecast;
+    private string _city = string.Empty;
+    private string? _error;
+    private bool _isLoading;
+
+    protected override Task OnInitializedAsync() => LoadAsync(null);
+
+    private Task SearchAsync() => LoadAsync(_city);
+
+    private async Task LoadAsync(string? city)
+    {
+        _isLoading = true;
+        _error = null;
+        StateHasChanged();
+
+        try
+        {
+            _forecast = await Weather.GetForecastAsync(city);
+            if (!string.IsNullOrWhiteSpace(city))
+            {
+                _city = city.Trim();
+            }
+        }
+        catch (WeatherException exception)
+        {
+            _error = exception.Message;
+        }
+        catch (Exception)
+        {
+            _error = "Não foi possível carregar a previsão agora. Tente novamente.";
+        }
+        finally
+        {
+            _isLoading = false;
+            StateHasChanged();
+        }
+    }
+
+    private static string Temperature(double value) =>
+        Math.Round(value).ToString("0", PtBr) + "°C";
+
+    private static string Speed(double value) =>
+        Math.Round(value).ToString("0", PtBr) + " km/h";
+
+    private static string Rain(double value) =>
+        value.ToString("0.#", PtBr) + " mm";
+
+    private static string DayLabel(WeatherDay day, int index)
+    {
+        if (index == 0)
+        {
+            return "Hoje";
+        }
+
+        var weekday = day.Date.ToString("ddd", PtBr);
+        return char.ToUpper(weekday[0], PtBr) + weekday[1..] + " " + day.Date.ToString("dd/MM", PtBr);
+    }
+
+    private static string Icon(int code) => code switch
+    {
+        0 => "☀️",
+        1 or 2 => "🌤️",
+        3 => "☁️",
+        45 or 48 => "🌫️",
+        51 or 53 or 55 or 56 or 57 => "🌦️",
+        61 or 63 or 65 or 66 or 67 => "🌧️",
+        71 or 73 or 75 or 77 or 85 or 86 => "🌨️",
+        80 or 81 or 82 => "🌦️",
+        95 or 96 or 99 => "⛈️",
+        _ => "🌡️"
+    };
+
+    private static string Describe(int code) => code switch
+    {
+        0 => "Céu limpo",
+        1 => "Predominantemente limpo",
+        2 => "Parcialmente nublado",
+        3 => "Nublado",
+        45 => "Neblina",
+        48 => "Neblina com geada",
+        51 => "Garoa leve",
+        53 => "Garoa moderada",
+        55 => "Garoa forte",
+        56 or 57 => "Garoa congelante",
+        61 => "Chuva leve",
+        63 => "Chuva moderada",
+        65 => "Chuva forte",
+        66 or 67 => "Chuva congelante",
+        71 => "Neve leve",
+        73 => "Neve moderada",
+        75 => "Neve forte",
+        77 => "Grãos de neve",
+        80 => "Pancadas de chuva leves",
+        81 => "Pancadas de chuva moderadas",
+        82 => "Pancadas de chuva fortes",
+        85 or 86 => "Pancadas de neve",
+        95 => "Tempestade",
+        96 or 99 => "Tempestade com granizo",
+        _ => "Condição desconhecida"
+    };
+}

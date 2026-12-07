@@ -201,10 +201,10 @@
         </div>
         <div class="field stock-search-field stock-total-search-field">
             <label for="movements-search">Buscar insumo</label>
-            <InputText id="movements-search"
-                       @bind-Value="_search"
-                       @bind-Value:event="oninput"
-                       placeholder="Digite o nome do insumo" />
+            <input id="movements-search"
+                   @bind="_search"
+                   @bind:event="oninput"
+                   placeholder="Digite o nome do insumo" />
         </div>
         <button class="button button-secondary clear-stock-filters"
                 type="button"
@@ -299,6 +299,12 @@
     private Guid? _categoryId;
     private string _search = string.Empty;
 
+    protected override async Task OnInitializedAsync()
+    {
+        await Inventory.LoadAsync();
+        await MovementService.LoadAsync();
+    }
+
     private decimal FormTotal => _form.Lines.Sum(GetLineTotal);
 
     private bool HasFilters =>
@@ -385,10 +391,16 @@
         _isFormOpen = false;
     }
 
-    private void SaveMovement()
+    private async Task SaveMovement()
     {
         var now = DateTime.Now;
         _form.Time = now.ToString("HH:mm");
+
+        if (_form.Date is not DateTime movementDate)
+        {
+            _errorMessage = "Informe a data da movimentação.";
+            return;
+        }
 
         if (_form.Lines.Any(line => line.ItemId is null || line.Quantity < 1))
         {
@@ -400,14 +412,14 @@
             .Select(line => new StockMovementLineDraft(line.ItemId!.Value, line.Quantity))
             .ToArray();
 
-        var occurredAt = _form.Date.Date.Add(now.TimeOfDay);
-        if (!MovementService.TryCreate(
-                occurredAt,
-                _form.Type == "Entrada",
-                _form.Reason,
-                _form.Observation,
-                lines,
-                out var error))
+        var occurredAt = movementDate.Date.Add(now.TimeOfDay);
+        var (success, error) = await MovementService.TryCreateAsync(
+            occurredAt,
+            _form.Type == "Entrada",
+            _form.Reason,
+            _form.Observation,
+            lines);
+        if (!success)
         {
             _errorMessage = error;
             return;
@@ -423,7 +435,8 @@
         [Required(ErrorMessage = "Selecione o tipo de movimentação.")]
         public string Type { get; set; } = string.Empty;
 
-        public DateTime Date { get; set; } = DateTime.Today;
+        [Required(ErrorMessage = "Informe a data da movimentação.")]
+        public DateTime? Date { get; set; } = DateTime.Today;
 
         public string Time { get; set; } = DateTime.Now.ToString("HH:mm");
 
